@@ -14,7 +14,20 @@
 
 module Cardano.Tools.DBServer where
 
-import Cardano.Tools.DB (DBError (..), Result (..), StandardBlock, getBlock, getHeader, getParent, getSnapshot, listSnapshots, makePoint, makeSlot, toBytestring, withDB)
+import Cardano.Tools.DB (
+  DB (..),
+  DBError (..),
+  Result (..),
+  StandardBlock,
+  getBlock,
+  getHeader,
+  getParent,
+  getSnapshot,
+  listSnapshots,
+  makePoint,
+  toBytestring,
+  withDB,
+ )
 import Control.Monad (forever)
 import Control.Tracer (Tracer (..), contramap, traceWith)
 import Data.Aeson (FromJSON (..), ToJSON, Value (..), encode, object, toJSON, (.=))
@@ -34,7 +47,7 @@ import Network.HTTP.Types (Status, status200, status400, status404, statusCode, 
 import Network.Socket (PortNumber)
 import Network.Wai (Application, Middleware, pathInfo, requestMethod, responseLBS, responseStatus)
 import qualified Network.Wai.Handler.Warp as Warp
-import Ouroboros.Consensus.Storage.ChainDB (ChainDB, TraceEvent)
+import Ouroboros.Consensus.Storage.ChainDB (TraceEvent)
 import Ouroboros.Consensus.Util.IOLike (MonadSTM (writeTQueue), atomically, newTQueueIO, readTQueue, withAsync)
 import System.IO (Handle, hFlush)
 
@@ -63,7 +76,7 @@ run tracer (fromIntegral -> port) host configurationFile databaseDirectory = do
         & Warp.setMaximumBodyFlush Nothing
         & Warp.setBeforeMainLoop (traceWith tr (HttpListenLog (ListenEvent {host, port})))
 
-webApp :: ChainDB IO StandardBlock -> Application
+webApp :: DB -> Application
 webApp db req send =
   case pathInfo req of
     ["snapshots"] -> handleGetSnapshots
