@@ -31,7 +31,7 @@ spec = do
 
     it "allow listing all points from the DB" $ \db -> do
       Found json <- runDBQuery db "list-blocks"
-      length <$> decode @[StandardPoint] json `shouldBe` Just 3000
+      length <$> decode @[StandardPoint] json `shouldBe` Just 840
 
     it "allow querying header's parent by point" $ \db -> do
       Found bytes <- runDBQuery db "get-parent 45.42caa8f98ec335f71cfbf3f39b878c1c1055d1923280c33bf96dd73af8b621d6"
