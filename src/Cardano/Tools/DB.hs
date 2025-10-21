@@ -99,6 +99,7 @@ type StandardPoint = RealPoint StandardBlock
 
 type Hash = HeaderHash StandardBlock
 
+{-# COMPLETE StandardPoint #-}
 pattern StandardPoint :: SlotNo -> HeaderHash StandardBlock -> StandardPoint
 pattern StandardPoint slot hash = RealPoint slot hash
 
@@ -196,15 +197,21 @@ getHeader :: DB -> StandardPoint -> IO (Result LBS.ByteString)
 getHeader (DB db') point =
   either (const $ Err NotFound) Found <$> getBlockComponent_ db' GetRawHeader point
 
+
 getParent :: DB -> StandardPoint -> IO (Result LBS.ByteString)
-getParent chainDB@(DB db') point =
+getParent chainDB@(DB db') point@(StandardPoint slot _) =
   getBlockComponent_ db' GetHeader point >>= \case
     Left _ -> pure (Err NotFound)
     Right header ->
       case headerPrevHash header of
         BlockHash headerHash ->
-          getHeader chainDB (RealPoint (SlotNo 0) headerHash) -- FIXME
+          findParent slot 1 headerHash
         GenesisHash -> pure (Err InitialHeader)
+  where
+    findParent startSlot offset hash = do
+      getHeader chainDB (StandardPoint (startSlot - offset) hash) >>= \case 
+        Err _ -> findParent startSlot (offset + 1) hash
+        hdr -> pure hdr
 
 getBlock :: DB -> StandardPoint -> IO (Result LBS.ByteString)
 getBlock (DB db') point =
