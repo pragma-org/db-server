@@ -208,6 +208,8 @@ getParent chainDB@(DB db') point@(StandardPoint slot _) =
           findParent slot 1 headerHash
         GenesisHash -> pure (Err InitialHeader)
   where
+    -- FIXME this should always terminate in healthy database but should be resistant
+    -- to a 'tampered' or artificial database --> add a stop condition.
     findParent startSlot offset hash = do
       getHeader chainDB (StandardPoint (startSlot - offset) hash) >>= \case 
         Err _ -> findParent startSlot (offset + 1) hash
