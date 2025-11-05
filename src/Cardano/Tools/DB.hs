@@ -4,7 +4,6 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -42,8 +41,7 @@ module Cardano.Tools.DB
   )
 where
 
-import Cardano.Crypto.Hash (hashToBytes)
-import Cardano.Ledger.Crypto (StandardCrypto)
+import Cardano.Protocol.Crypto (StandardCrypto)
 import Cardano.Ledger.Binary (serialize)
 import Cardano.Slotting.Slot (SlotNo (..), WithOrigin (..))
 import Cardano.Tools.DBAnalyser.Block.Cardano (Args (CardanoBlockArgs))
@@ -58,8 +56,8 @@ import qualified Data.Text as Text
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import Ouroboros.Consensus.Block (ChainHash (..), ConvertRawHash (fromRawHash), Proxy (..), headerPrevHash, toRawHash)
-import Ouroboros.Consensus.Block.Abstract (HeaderHash)
+import Ouroboros.Consensus.Block (ChainHash (..), ConvertRawHash (fromRawHash), Proxy (..), headerPrevHash, toRawHash, WithOrigin (..))
+import Ouroboros.Consensus.Block.Abstract (HeaderHash, Point (GenesisPoint))
 import Ouroboros.Consensus.Block.RealPoint
 import Ouroboros.Consensus.Cardano (CardanoBlock)
 import Ouroboros.Consensus.Cardano.Block (LedgerState (..))
@@ -68,21 +66,29 @@ import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState (ledgerState))
 import qualified Ouroboros.Consensus.Node as Node
 import qualified Ouroboros.Consensus.Node.InitStorage as Node
 import Ouroboros.Consensus.Node.ProtocolInfo (ProtocolInfo (..))
-import Ouroboros.Consensus.Shelley.Ledger (LedgerState (shelleyLedgerState), ShelleyTip (..), shelleyLedgerTip)
-import Ouroboros.Consensus.Shelley.Protocol.Abstract (ShelleyHash (..))
-import Ouroboros.Consensus.Storage.ChainDB (BlockComponent (..), ChainDB, IteratorResult (..), TraceEvent, defaultArgs, getBlockComponent, streamAll)
+import Ouroboros.Consensus.Shelley.Ledger (LedgerState (shelleyLedgerState))
+import Ouroboros.Consensus.Storage.ChainDB
+    ( BlockComponent(..),
+      ChainDB,
+      TraceEvent,
+      defaultArgs,
+      getBlockComponent,
+      streamAll,
+      cdbImmDbArgs )
 import qualified Ouroboros.Consensus.Storage.ChainDB as ChainDB
 import Ouroboros.Consensus.Storage.ChainDB.Impl.Args (completeChainDbArgs, updateTracer)
-import Ouroboros.Consensus.Storage.LedgerDB (LedgerDB (..), LedgerDbFlavorArgs (LedgerDbFlavorArgsV2))
+import Ouroboros.Consensus.Storage.LedgerDB (LedgerDbFlavorArgs (LedgerDbFlavorArgsV2))
 import Ouroboros.Consensus.Util.IOLike (atomically)
-import Control.ResourceRegistry (withRegistry)
-import Ouroboros.Network.AnchoredSeq (lookupByMeasure)
-import qualified Ouroboros.Network.AnchoredSeq as Seq
+import Control.ResourceRegistry (withRegistry, runWithTempRegistry)
 import Text.Read (readMaybe)
 import qualified Data.Aeson.Types as Aeson
 import qualified Data.Aeson.KeyMap as KeyMap
 import Data.Aeson.Types (fromJSON)
 import qualified Ouroboros.Consensus.Storage.LedgerDB.V2.Args as V2
+import qualified Ouroboros.Consensus.Storage.ImmutableDB.API as ImmutableDB
+import qualified Ouroboros.Consensus.Storage.ImmutableDB.Impl as ImmutableDB
+import Ouroboros.Consensus.Storage.ImmutableDB.API (ImmutableDB (getBlockComponent_), stream_, getTip_, tipToRealPoint, IteratorResult(..))
+import Ouroboros.Consensus.Storage.ChainDB.API (StreamFrom(StreamFromExclusive), StreamTo (StreamToInclusive))
 
 type StandardBlock = CardanoBlock StandardCrypto
 
@@ -93,6 +99,7 @@ type StandardPoint = RealPoint StandardBlock
 
 type Hash = HeaderHash StandardBlock
 
+{-# COMPLETE StandardPoint #-}
 pattern StandardPoint :: SlotNo -> HeaderHash StandardBlock -> StandardPoint
 pattern StandardPoint slot hash = RealPoint slot hash
 
@@ -122,13 +129,13 @@ instance FromJSON StandardPoint where
 
 type DBTrace = TraceEvent StandardBlock
 
-type DB = ChainDB IO StandardBlock
+newtype DB = DB {db :: ImmutableDB IO StandardBlock}
 
 withDB ::
   FilePath ->
   FilePath ->
   Tracer IO DBTrace ->
-  (ChainDB IO StandardBlock -> IO a) ->
+  (DB -> IO a) ->
   IO a
 withDB configurationFile databaseDir tracer k = do
   let args = CardanoBlockArgs configurationFile Nothing
@@ -152,7 +159,10 @@ withDB configurationFile databaseDir tracer k = do
               (Node.stdMkChainDbHasFS databaseDir)
               ldbArgs
               defaultArgs
-    ChainDB.withDB chainDbArgs $ \chainDB -> k chainDB
+        immutableDbArgs = cdbImmDbArgs chainDbArgs
+    ImmutableDB.withDB
+      (ImmutableDB.openDB immutableDbArgs runWithTempRegistry)
+        $ \chainDB -> k (DB chainDB)
 
 parsePoint :: Text -> Maybe StandardPoint
 parsePoint txt =
@@ -183,23 +193,31 @@ toBytestring = fromString . show
 data Result a = Err DBError | Found a
   deriving stock (Eq, Show)
 
-getHeader :: ChainDB IO StandardBlock -> StandardPoint -> IO (Result LBS.ByteString)
-getHeader db point =
-  maybe (Err NotFound) Found <$> getBlockComponent db GetRawHeader point
+getHeader :: DB -> StandardPoint -> IO (Result LBS.ByteString)
+getHeader (DB db') point =
+  either (const $ Err NotFound) Found <$> getBlockComponent_ db' GetRawHeader point
 
-getParent :: ChainDB IO StandardBlock -> StandardPoint -> IO (Result LBS.ByteString)
-getParent db point =
-  getBlockComponent db GetHeader point >>= \case
-    Nothing -> pure (Err NotFound)
-    Just header ->
+
+getParent :: DB -> StandardPoint -> IO (Result LBS.ByteString)
+getParent chainDB@(DB db') point@(StandardPoint slot _) =
+  getBlockComponent_ db' GetHeader point >>= \case
+    Left _ -> pure (Err NotFound)
+    Right header ->
       case headerPrevHash header of
         BlockHash headerHash ->
-          getHeader db (RealPoint (SlotNo 0) headerHash) -- FIXME
+          findParent slot 1 headerHash
         GenesisHash -> pure (Err InitialHeader)
+  where
+    -- FIXME this should always terminate in healthy database but should be resistant
+    -- to a 'tampered' or artificial database --> add a stop condition.
+    findParent startSlot offset hash = do
+      getHeader chainDB (StandardPoint (startSlot - offset) hash) >>= \case 
+        Err _ -> findParent startSlot (offset + 1) hash
+        hdr -> pure hdr
 
-getBlock :: ChainDB IO StandardBlock -> StandardPoint -> IO (Result LBS.ByteString)
-getBlock db point =
-  maybe (Err NotFound) Found <$> getBlockComponent db GetRawBlock point
+getBlock :: DB -> StandardPoint -> IO (Result LBS.ByteString)
+getBlock (DB db') point =
+  either (const $ Err NotFound) Found <$> getBlockComponent_ db' GetRawBlock point
 
 --pointOfState :: LedgerState StandardBlock -> StandardPoint
 --pointOfState = \case
@@ -224,32 +242,38 @@ getBlock db point =
 makeSlot :: Text -> Maybe SlotNo
 makeSlot slotTxt = fromInteger <$> readMaybe (Text.unpack slotTxt)
 
-listSnapshots :: ChainDB IO StandardBlock -> IO [StandardPoint]
+listSnapshots :: DB -> IO [StandardPoint]
 listSnapshots db = do
   --LedgerDB {getPastLedgerState} <- atomically $ ChainDB.getCurrentLedger db
   --let snapshotsList :: [LedgerState StandardBlock] = ledgerState . unCheckpoint <$> Seq.toOldestFirst getPastLedgerState
   --pure $ pointOfState <$> snapshotsList
   pure []
 
-listBlocks :: ChainDB IO StandardBlock -> IO [StandardPoint]
-listBlocks db = do
-  withRegistry $ \registry ->
-    streamAll db registry GetHeader >>= go []
+listBlocks :: DB -> IO [StandardPoint]
+listBlocks (DB db) = do
+  withRegistry $ \registry -> do
+    atomically (getTip_ db) >>= \case
+      Origin -> pure []
+      NotOrigin pt -> do
+        let from = StreamFromExclusive GenesisPoint
+        let to = StreamToInclusive (tipToRealPoint pt)
+        stream_ db registry GetHeader from to >>= \case
+          Left _ -> pure []
+          Right iter -> go [] iter
   where
     go acc iter = do
-      ChainDB.iteratorNext iter >>= \case
+      ImmutableDB.iteratorNext iter >>= \case
         IteratorResult hdr -> go (headerRealPoint hdr : acc) iter
         IteratorExhausted -> pure acc
-        IteratorBlockGCed _ ->
-          error "block on the current chain was garbage-collected"
 
-getSnapshot :: ChainDB IO StandardBlock -> StandardPoint -> IO (Result LBS.ByteString)
-getSnapshot db point = do
-  maybeLedgerState <- atomically $ ChainDB.getPastLedger db $ realPointToPoint point
-  case ledgerState <$> maybeLedgerState of
-    Just (LedgerStateConway state) ->
-      pure $ Found $ serialize (toEnum 10) $ shelleyLedgerState state
-    _other -> pure (Err NotFound)
+getSnapshot :: DB -> StandardPoint -> IO (Result LBS.ByteString)
+getSnapshot (DB db) point = do
+--  maybeLedgerState <- atomically $ ChainDB.getPastLedger db $ realPointToPoint point
+--  case ledgerState <$> maybeLedgerState of
+--    Just (LedgerStateConway state) ->
+--      pure $ Found $ serialize (toEnum 10) $ shelleyLedgerState state
+--    _other -> pure (Err NotFound)
+  pure (Err NotFound)
 
 
 -- # LedgerDb Configuration
